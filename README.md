@@ -7,7 +7,7 @@ Use it for business processes that span time and people, such as expense approva
 ## Install
 
 ```bash
-dotnet add package Loom
+dotnet add package abderrelmsd.Loom
 ```
 
 ## Quick start
