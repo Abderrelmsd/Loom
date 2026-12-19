@@ -33,13 +33,33 @@ internal sealed class LoomOptionsValidator : IValidateOptions<LoomOptions>
 }
 
 internal sealed class WorkflowEngine(IWorkflowRegistry registry, IWorkflowStore store, ActionRegistry actions, IServiceScopeFactory scopes, ITenantContextAccessor tenants,
-    IServiceProvider sp, IOptions<LoomOptions> options, TimeProvider time, ILogger<WorkflowEngine> logger) : IWorkflowEngine
+    IServiceProvider sp, IOptions<LoomOptions> options, TimeProvider time, ILogger<WorkflowEngine> logger, IEnumerable<IWorkflowDefinitionSource> sources) : IWorkflowEngine
 {
     private readonly LoomOptions _o = options.Value;
+    private readonly IReadOnlyList<IWorkflowDefinitionSource> _sources = [.. sources];
+
+    /// <summary>A definition from the registry, else from the sources (in the ambient tenant); null when nobody knows it.</summary>
+    private async ValueTask<WorkflowDefinition?> FindAsync(string name, int? version, CancellationToken ct)
+    {
+        if (registry.TryGet(name, version) is { } registered) return registered;
+        foreach (var source in _sources)
+        {
+            if (await source.FindAsync(name, version, ct) is not { } found) continue;
+            var errors = WorkflowValidator.Validate(found);
+            if (errors.Count > 0) throw new WorkflowValidationException(errors);
+            if (found.Name != name || (version is { } v && found.Version != v))
+                throw new WorkflowException($"Definition source returned '{found.Name}' v{found.Version} for '{name}'{(version is null ? "" : $" v{version}")}.");
+            return found;
+        }
+        return null;
+    }
+
+    private async ValueTask<WorkflowDefinition> GetDefinitionAsync(string name, int? version, CancellationToken ct)
+        => await FindAsync(name, version, ct) ?? throw new UnknownWorkflowException(name, version);
 
     public async Task<WorkflowRun> StartAsync(string workflow, JsonNode? input = null, StartOptions? options = null, CancellationToken cancellationToken = default)
     {
-        var def = registry.Get(workflow, options?.Version);
+        var def = await GetDefinitionAsync(workflow, options?.Version, cancellationToken);
         var tenantId = tenants.RequireTenantId();
 
         if (options?.IdempotencyKey is { } key && await store.FindByKeyAsync(key, cancellationToken) is { } existing) return existing;
@@ -66,7 +86,7 @@ internal sealed class WorkflowEngine(IWorkflowRegistry registry, IWorkflowStore 
         if (run.Status != WorkflowStatus.WaitingApproval || run.CurrentStep is null)
             throw new InvalidRunStateException($"Run {runId} is {run.Status}, not waiting for approval.");
 
-        var def = registry.Get(run.Workflow, run.WorkflowVersion);
+        var def = await GetDefinitionAsync(run.Workflow, run.WorkflowVersion, cancellationToken);
         var step = def.Step(run.CurrentStep)!;
         var allowed = step.Approval?.Approvers ?? [];
         if (allowed.Count > 0 && (decision.DecidedBy is null || !allowed.Contains(decision.DecidedBy, StringComparer.Ordinal)))
@@ -89,7 +109,59 @@ internal sealed class WorkflowEngine(IWorkflowRegistry registry, IWorkflowStore 
     {
         var run = await store.GetAsync(runId, cancellationToken) ?? throw new RunNotFoundException(runId);
         if (run.IsFinished) throw new InvalidRunStateException($"Run {runId} already finished ({run.Status}).");
-        await FinishAsync(run, registry.TryGet(run.Workflow, run.WorkflowVersion), WorkflowStatus.Cancelled, "Cancelled.", cancellationToken);
+        run.WakeAt = null;
+        await FinishAsync(run, await FindAsync(run.Workflow, run.WorkflowVersion, cancellationToken), WorkflowStatus.Cancelled, "Cancelled.", cancellationToken);
+        return run;
+    }
+
+    public async Task<WorkflowRun> WakeAsync(Guid runId, CancellationToken cancellationToken = default)
+    {
+        var run = await store.GetAsync(runId, cancellationToken) ?? throw new RunNotFoundException(runId);
+        if (run.Status != WorkflowStatus.Waiting || run.CurrentStep is null) return run;      // woken already, cancelled, or not waiting
+        var now = time.GetUtcNow();
+        if (run.WakeAt > now) return run;                                                   // early: its own wake-up is still to come
+        var def = await GetDefinitionAsync(run.Workflow, run.WorkflowVersion, cancellationToken);
+        var step = def.Step(run.CurrentStep) ?? throw new WorkflowException($"Run {run.Id} points at unknown step '{run.CurrentStep}'.");
+        run.History.Add(new StepRecord(step.Id, step.Kind, StepOutcome.Woke, 1, run.WakeAt ?? now, now));
+        run.Status = WorkflowStatus.Running;
+        run.WakeAt = null;
+        run.CurrentStep = step.Next;
+        await SaveAsync(run, cancellationToken);                                           // claims it: a concurrent wake-up gets a conflict
+        return await AdvanceAsync(run, def, cancellationToken);
+    }
+
+    public async Task<int> WakeDueAsync(int max = 500, CancellationToken cancellationToken = default)
+    {
+        var due = await store.ListDueAsync(time.GetUtcNow(), Math.Clamp(max, 1, 10_000), cancellationToken);
+        var woken = 0;
+        foreach (var candidate in due)
+        {
+            using var _ = tenants.Use(candidate.TenantId);
+            try
+            {
+                var run = await WakeAsync(candidate.Id, cancellationToken);
+                if (run.Status != WorkflowStatus.Waiting || run.WakeAt != candidate.WakeAt) woken++;
+            }
+            catch (WorkflowConflictException) { /* woken by someone else */ }
+            catch (Exception ex) when (ex is not OperationCanceledException) { logger.LogError(ex, "Waking run {Run} failed", candidate.Id); }
+        }
+        return woken;
+    }
+
+    public async Task<WorkflowRun> MigrateAsync(Guid runId, int toVersion, string? atStep = null, CancellationToken cancellationToken = default)
+    {
+        var run = await store.GetAsync(runId, cancellationToken) ?? throw new RunNotFoundException(runId);
+        if (run.IsFinished) throw new InvalidRunStateException($"Run {runId} already finished ({run.Status}).");
+        var target = await GetDefinitionAsync(run.Workflow, toVersion, cancellationToken);
+        var stepId = atStep ?? run.CurrentStep;
+        if (stepId is null || target.Step(stepId) is null)
+            throw new InvalidRunStateException($"Version {toVersion} of '{run.Workflow}' has no step '{stepId}' to continue run {runId} at.");
+        var now = time.GetUtcNow();
+        run.History.Add(new StepRecord(run.CurrentStep ?? stepId, target.Step(stepId)!.Kind, StepOutcome.Succeeded, 0, now, now, null,
+            $"migrated from v{run.WorkflowVersion} to v{toVersion}"));
+        run.WorkflowVersion = toVersion;
+        run.CurrentStep = stepId;
+        await SaveAsync(run, cancellationToken);
         return run;
     }
 
@@ -110,7 +182,7 @@ internal sealed class WorkflowEngine(IWorkflowRegistry registry, IWorkflowStore 
             {
                 var run = await store.GetAsync(candidate.Id, cancellationToken);
                 if (run is null || run.Status != WorkflowStatus.Running) continue;
-                var def = registry.TryGet(run.Workflow, run.WorkflowVersion);
+                var def = await FindAsync(run.Workflow, run.WorkflowVersion, cancellationToken);
                 if (def is null) { logger.LogWarning("Cannot recover run {Run}: {Workflow} v{Version} is not registered", run.Id, run.Workflow, run.WorkflowVersion); continue; }
                 run.UpdatedAt = time.GetUtcNow();
                 await store.SaveAsync(run, cancellationToken);                 // claims it: a competing recovery gets a conflict
@@ -153,6 +225,37 @@ internal sealed class WorkflowEngine(IWorkflowRegistry registry, IWorkflowStore 
                     await SaveAsync(run, ct);
                     await PublishAsync(new ApprovalRequested(run.Id, run.Workflow, run.WorkflowVersion, step.Id, step.Approval!.Approvers, step.Approval.Description), run, ct);
                     return run;
+                }
+                case StepKind.Wait:
+                {
+                    var wakeAt = WakeTime(step.Wait!, run.Data, started);
+                    if (wakeAt <= started)
+                    {
+                        run.History.Add(new StepRecord(step.Id, step.Kind, StepOutcome.Woke, 1, started, started, null, "already due"));
+                        run.CurrentStep = step.Next;
+                        await SaveAsync(run, ct);
+                        break;
+                    }
+                    run.Status = WorkflowStatus.Waiting;
+                    run.WakeAt = wakeAt;
+                    run.History.Add(new StepRecord(step.Id, step.Kind, StepOutcome.Waiting, 1, started, started, null, $"until {wakeAt:O}"));
+                    await SaveAsync(run, ct);
+                    if (sp.GetService<IWorkflowWakeScheduler>() is { } scheduler)
+                    {
+                        try { await scheduler.ScheduleAsync(run.Id, run.TenantId, wakeAt, ct); }
+                        catch (Exception ex) when (ex is not OperationCanceledException) { logger.LogError(ex, "Scheduling the wake-up of run {Run} failed; the sweep will wake it", run.Id); }
+                    }
+                    return run;
+                }
+                case StepKind.Split:
+                {
+                    var branch = Branch(step.Branches!, run.Id, step.Id);
+                    run.History.Add(new StepRecord(step.Id, step.Kind, StepOutcome.Branched, 1, started, time.GetUtcNow(), null, branch.Label ?? branch.Next));
+                    var splits = run.Data["splits"] as JsonObject ?? (JsonObject)(run.Data["splits"] = new JsonObject());
+                    splits[step.Id] = branch.Label ?? branch.Next;
+                    run.CurrentStep = branch.Next;
+                    await SaveAsync(run, ct);
+                    break;
                 }
                 default:
                     await RunActionAsync(run, def, step, started, ct);
@@ -209,6 +312,31 @@ internal sealed class WorkflowEngine(IWorkflowRegistry registry, IWorkflowStore 
             return;
         }
         await FinishAsync(run, def, WorkflowStatus.Failed, $"Step '{step.Id}' failed after {attempt} attempt(s): {error}", ct);
+    }
+
+    /// <summary>The later of now + duration and the time at the path (a missing or unreadable time counts as now).</summary>
+    internal static DateTimeOffset WakeTime(WaitDefinition wait, JsonNode data, DateTimeOffset now)
+    {
+        var at = now + (wait.Duration ?? TimeSpan.Zero);
+        if (wait.UntilPath is { } path && DataPath.Resolve(data, path) is JsonValue value && value.TryGetValue<string>(out var text)
+            && DateTimeOffset.TryParse(text, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out var until)
+            && until > at)
+            at = until;
+        return at;
+    }
+
+    /// <summary>A branch chosen by weight from a hash of the run and step ids: uniform across runs, and the same on every re-execution.</summary>
+    internal static SplitBranch Branch(IReadOnlyList<SplitBranch> branches, Guid runId, string stepId)
+    {
+        var total = branches.Sum(b => b.Weight);
+        var hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes($"{runId:N}:{stepId}"));
+        var roll = (int)(BitConverter.ToUInt64(hash, 0) % (ulong)total);
+        foreach (var b in branches)
+        {
+            if (roll < b.Weight) return b;
+            roll -= b.Weight;
+        }
+        return branches[^1];
     }
 
     private async Task SaveAsync(WorkflowRun run, CancellationToken ct)

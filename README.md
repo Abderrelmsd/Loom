@@ -32,11 +32,13 @@ await engine.ResumeAsync(run.Id, new ApprovalDecision(true, "cfo"));      // wak
 
 ## Steps
 
-A `WorkflowDefinition` has a name, a version, a start step, steps and triggers, and is plain JSON-serializable data. It is validated when registered (all problems reported at once), and startup fails on an invalid graph. There are three kinds of step:
+A `WorkflowDefinition` has a name, a version, a start step, steps and triggers, and is plain JSON-serializable data. It is validated when registered (all problems reported at once), and startup fails on an invalid graph. There are five kinds of step:
 
 - **Action** calls a registered `IWorkflowAction` with parameters.
 - **Condition** branches on run data (`IfTrue` / `IfFalse`).
 - **Approval** pauses until a person decides.
+- **Wait** pauses durably for a `Duration`, or until the time at `UntilPath` in the run data (the later of the two), then goes to `Next`.
+- **Split** sends each run down one of weighted `Branches`. The branch is chosen from a hash of the run and step ids, so it is uniform across runs and never re-rolled by recovery; it is recorded in `data.splits.{step}`.
 
 Conditions are `path op value` leaves with `All` / `Any` composites. Operators: `Eq`, `Ne`, `Gt`, `Gte`, `Lt`, `Lte`, `Contains`, `In`, `Exists`; numbers compare numerically. Parameters can reference run data with `{{path}}`, and a whole-value reference keeps its JSON type. There is deliberately no scripting language; anything richer belongs in an action.
 
@@ -49,6 +51,21 @@ Versions are immutable. Registering the same name and version with different con
 ## Running and state
 
 The engine advances a run step by step and saves after each one (status, current step, JSON data, step history, and a revision). Optimistic concurrency on the revision means two instances cannot advance the same run; the loser gets `WorkflowConflictException`.
+
+## Waits
+
+Reaching a wait sets the run to `Waiting` with its `WakeAt`, saves it and returns: nothing holds a thread or a timer. Something must call `WakeAsync(runId)` when it is due:
+
+- Register an `IWorkflowWakeScheduler` to be told each run's wake-up time (for example, to schedule a durable message that calls `WakeAsync` in the run's tenant).
+- `WakeDueAsync()` is a cross-tenant sweep over due runs; the recovery job runs it too, so a lost scheduled wake-up is only late, never lost.
+
+An early or repeated `WakeAsync` changes nothing, and a wake-up claims the run through its revision, so two wake-ups cannot both continue it.
+
+## Definitions authored at run time
+
+The registry holds definitions known at startup. Definitions that users author and store (per tenant) come from an `IWorkflowDefinitionSource` (`AddWorkflowDefinitionSource<T>()`), which the engine asks, in the ambient tenant, for any name or version the registry lacks. Returned definitions are validated, and must be immutable per version like registered ones. Triggers of sourced definitions are the host's to wire.
+
+`MigrateAsync(runId, toVersion)` moves an unfinished run to another version at the step with the same id (or one you name), for hosts that let users choose between migrating runs and letting them finish on their version.
 
 ## Approvals
 
@@ -69,7 +86,7 @@ A run left `Running` by a dead instance is picked up by `ResumeStalledAsync`, wh
 
 ## Events
 
-`loom.approval-requested` and `loom.run-finished`.
+`loom.approval-requested` and `loom.run-finished`. A run's status is one of `Running`, `WaitingApproval`, `Waiting`, `Succeeded`, `Failed`, `Rejected` or `Cancelled`.
 
 ## Configuration
 

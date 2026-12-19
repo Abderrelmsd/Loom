@@ -27,6 +27,26 @@ public interface IWorkflowRegistry
     IReadOnlyList<WorkflowDefinition> Latest();
 }
 
+/// <summary>
+/// Supplies workflow definitions the registry does not hold, such as ones users author at run time and store per tenant. Consulted, in the
+/// ambient tenant, when the registry has no such name (or version). A definition returned here is validated and must be immutable per version.
+/// </summary>
+public interface IWorkflowDefinitionSource
+{
+    /// <summary>The definition, or null when this source does not know it. <paramref name="version"/> null means the latest.</summary>
+    ValueTask<WorkflowDefinition?> FindAsync(string name, int? version, CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// Optional: wakes waiting runs at the right moment (a durable scheduled message, say). Without one, waiting runs are woken by
+/// <see cref="IWorkflowEngine.WakeDueAsync"/> sweeps (the recovery job also runs one).
+/// </summary>
+public interface IWorkflowWakeScheduler
+{
+    /// <summary>Asks for <see cref="IWorkflowEngine.WakeAsync"/> on the run at (or after) <paramref name="wakeAt"/>, in its tenant.</summary>
+    Task ScheduleAsync(Guid runId, string tenantId, DateTimeOffset wakeAt, CancellationToken cancellationToken);
+}
+
 public sealed class StartOptions
 {
     /// <summary>Default: the latest registered version.</summary>
@@ -44,6 +64,21 @@ public interface IWorkflowEngine
     Task<WorkflowRun> ResumeAsync(Guid runId, ApprovalDecision decision, CancellationToken cancellationToken = default);
 
     Task<WorkflowRun> CancelAsync(Guid runId, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Continues a <see cref="WorkflowStatus.Waiting"/> run whose wait is over (a run not yet due, or not waiting, is returned unchanged,
+    /// so an early or repeated wake-up is harmless).
+    /// </summary>
+    Task<WorkflowRun> WakeAsync(Guid runId, CancellationToken cancellationToken = default);
+
+    /// <summary>Cross-tenant sweep: wakes up to <paramref name="max"/> waiting runs that are due. Returns how many were woken.</summary>
+    Task<int> WakeDueAsync(int max = 500, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Moves an unfinished run onto another version of its workflow, at the step with the same id (or <paramref name="atStep"/>).
+    /// Throws <see cref="InvalidRunStateException"/> when that step does not exist in the target version.
+    /// </summary>
+    Task<WorkflowRun> MigrateAsync(Guid runId, int toVersion, string? atStep = null, CancellationToken cancellationToken = default);
     Task<WorkflowRun> GetAsync(Guid runId, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<WorkflowRun>> ListAsync(string? workflow = null, WorkflowStatus? status = null, int take = 50, CancellationToken cancellationToken = default);
 
@@ -63,4 +98,6 @@ public interface IWorkflowStore
     Task<IReadOnlyList<WorkflowRun>> ListAsync(string? workflow, WorkflowStatus? status, int take, CancellationToken ct);
     /// <summary>Cross-tenant: Running runs not updated since <paramref name="updatedBefore"/>.</summary>
     Task<IReadOnlyList<WorkflowRun>> ListStalledAsync(DateTimeOffset updatedBefore, CancellationToken ct);
+    /// <summary>Cross-tenant: up to <paramref name="take"/> Waiting runs with <see cref="WorkflowRun.WakeAt"/> at or before <paramref name="now"/>, earliest first.</summary>
+    Task<IReadOnlyList<WorkflowRun>> ListDueAsync(DateTimeOffset now, int take, CancellationToken ct);
 }

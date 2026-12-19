@@ -21,6 +21,7 @@ public class WorkflowRunRow : ITenantScoped
     public DateTimeOffset UpdatedAt { get; set; }
     public DateTimeOffset? FinishedAt { get; set; }
     public long Rev { get; set; }
+    public DateTimeOffset? WakeAt { get; set; }
 }
 
 public sealed class LoomDb(DbContextOptions<LoomDb> options, ITenantContext tenant) : BedrockDbContext(options, tenant)
@@ -37,6 +38,7 @@ public sealed class LoomDb(DbContextOptions<LoomDb> options, ITenantContext tena
             e.Property(x => x.Rev).IsConcurrencyToken();
             e.HasIndex(x => new { x.TenantId, x.Workflow, x.StartedAt });
             e.HasIndex(x => new { x.Status, x.UpdatedAt });
+            e.HasIndex(x => new { x.Status, x.WakeAt });
             e.HasIndex(x => new { x.TenantId, x.IdempotencyKey }).IsUnique().HasFilter("\"IdempotencyKey\" IS NOT NULL");
         });
         base.OnModelCreating(mb);
@@ -111,6 +113,13 @@ public sealed class EfWorkflowStore(ILoomDbFactory dbs) : IWorkflowStore
         return (await q.OrderByDescending(r => r.StartedAt).Take(take).ToListAsync(ct)).Select(ToRun).ToList();
     }
 
+    public async Task<IReadOnlyList<WorkflowRun>> ListDueAsync(DateTimeOffset now, int take, CancellationToken ct)
+    {
+        await using var db = dbs.CreateSystem();
+        return (await db.Runs.AsNoTracking().Where(r => r.Status == WorkflowStatus.Waiting && r.WakeAt <= now).OrderBy(r => r.WakeAt).Take(take)
+            .ToListAsync(ct)).Select(ToRun).ToList();
+    }
+
     public async Task<IReadOnlyList<WorkflowRun>> ListStalledAsync(DateTimeOffset updatedBefore, CancellationToken ct)
     {
         await using var db = dbs.CreateSystem();
@@ -122,6 +131,7 @@ public sealed class EfWorkflowStore(ILoomDbFactory dbs) : IWorkflowStore
         row.Id = run.Id; row.Workflow = run.Workflow; row.WorkflowVersion = run.WorkflowVersion; row.Status = run.Status; row.CurrentStep = run.CurrentStep;
         row.DataJson = run.Data.ToJsonString(); row.HistoryJson = JsonSerializer.Serialize(run.History, WorkflowJson.Options);
         row.Error = run.Error; row.IdempotencyKey = run.IdempotencyKey; row.StartedAt = run.StartedAt; row.UpdatedAt = run.UpdatedAt; row.FinishedAt = run.FinishedAt;
+        row.WakeAt = run.WakeAt;
         if (row.TenantId.Length == 0) row.TenantId = run.TenantId; // stamped again by the tenant interceptor on insert
     }
 
@@ -129,6 +139,6 @@ public sealed class EfWorkflowStore(ILoomDbFactory dbs) : IWorkflowStore
     {
         Id = r.Id, TenantId = r.TenantId, Workflow = r.Workflow, WorkflowVersion = r.WorkflowVersion, Status = r.Status, CurrentStep = r.CurrentStep,
         Data = (JsonObject)JsonNode.Parse(r.DataJson)!, History = JsonSerializer.Deserialize<List<StepRecord>>(r.HistoryJson, WorkflowJson.Options) ?? [],
-        Error = r.Error, IdempotencyKey = r.IdempotencyKey, StartedAt = r.StartedAt, UpdatedAt = r.UpdatedAt, FinishedAt = r.FinishedAt, Rev = r.Rev,
+        Error = r.Error, IdempotencyKey = r.IdempotencyKey, StartedAt = r.StartedAt, UpdatedAt = r.UpdatedAt, FinishedAt = r.FinishedAt, Rev = r.Rev, WakeAt = r.WakeAt,
     };
 }

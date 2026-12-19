@@ -64,13 +64,19 @@ public static class ServiceCollectionExtensions
         return services;
     }
 
-    /// <summary>Registers the job that continues orphaned runs (see <see cref="IWorkflowEngine.ResumeStalledAsync"/>). Requires Metronome.</summary>
+    /// <summary>Registers the job that continues orphaned runs (see <see cref="IWorkflowEngine.ResumeStalledAsync"/>) and wakes waits that are due. Requires Metronome.</summary>
     public static IServiceCollection AddLoomRecoveryJob(this IServiceCollection services)
         => services.AddScheduledJob("loom:recover-stalled-runs", "*/5 * * * *", async (ctx, ct) =>
         {
             var o = ctx.Services.GetRequiredService<IOptions<LoomOptions>>().Value;
-            await ctx.Services.GetRequiredService<IWorkflowEngine>().ResumeStalledAsync(o.StalledAfter, ct);
+            var engine = ctx.Services.GetRequiredService<IWorkflowEngine>();
+            await engine.ResumeStalledAsync(o.StalledAfter, ct);
+            await engine.WakeDueAsync(cancellationToken: ct);                                    // waits whose scheduled wake-up was lost
         });
+
+    /// <summary>Adds a source of definitions the registry does not hold (authored at run time, stored per tenant).</summary>
+    public static IServiceCollection AddWorkflowDefinitionSource<T>(this IServiceCollection services) where T : class, IWorkflowDefinitionSource
+        => services.AddSingleton<IWorkflowDefinitionSource, T>();
 
     public static IServiceCollection AddWorkflowAction<T>(this IServiceCollection services) where T : class, IWorkflowAction
         => services.AddSingleton<IWorkflowAction, T>();

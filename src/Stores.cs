@@ -50,6 +50,13 @@ public sealed class InMemoryWorkflowStore(ITenantContext tenant) : IWorkflowStor
                 .OrderByDescending(r => r.StartedAt).Take(take).Select(r => r.Clone()).ToList());
     }
 
+    public Task<IReadOnlyList<WorkflowRun>> ListDueAsync(DateTimeOffset now, int take, CancellationToken ct)
+    {
+        lock (_gate)
+            return Task.FromResult<IReadOnlyList<WorkflowRun>>(_runs.Values.Where(r => r.Status == WorkflowStatus.Waiting && r.WakeAt <= now)
+                .OrderBy(r => r.WakeAt).Take(take).Select(r => r.Clone()).ToList());
+    }
+
     public Task<IReadOnlyList<WorkflowRun>> ListStalledAsync(DateTimeOffset updatedBefore, CancellationToken ct)
     {
         lock (_gate)

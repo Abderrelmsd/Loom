@@ -479,3 +479,129 @@ public class DurabilityTests
         await Assert.ThrowsAsync<WorkflowConflictException>(() => store.SaveAsync(b, default));
     }
 }
+
+public class WaitSplitAndSourceTests
+{
+    private sealed class Scheduler : IWorkflowWakeScheduler
+    {
+        public List<(Guid Run, string Tenant, DateTimeOffset At)> Scheduled { get; } = [];
+        public Task ScheduleAsync(Guid runId, string tenantId, DateTimeOffset wakeAt, CancellationToken cancellationToken)
+        {
+            Scheduled.Add((runId, tenantId, wakeAt));
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class Source(Dictionary<(string Tenant, string Name, int Version), WorkflowDefinition> defs, ITenantContext tenant) : IWorkflowDefinitionSource
+    {
+        public ValueTask<WorkflowDefinition?> FindAsync(string name, int? version, CancellationToken cancellationToken)
+            => ValueTask.FromResult(defs.Where(d => d.Key.Tenant == tenant.TenantId && d.Key.Name == name && (version is null || d.Key.Version == version))
+                .OrderByDescending(d => d.Key.Version).Select(d => (WorkflowDefinition?)d.Value).FirstOrDefault());
+    }
+
+    private static StepDefinition Wait(string id, string? next, TimeSpan? duration = null, string? until = null)
+        => new(id, StepKind.Wait) { Wait = new WaitDefinition { Duration = duration, UntilPath = until }, Next = next };
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_wait_parks_the_run_until_it_is_due_and_an_early_wake_up_changes_nothing(bool ef)
+    {
+        var scheduler = new Scheduler();
+        await using var env = new Env(s =>
+        {
+            s.AddSingleton<IWorkflowWakeScheduler>(scheduler);
+            s.AddWorkflow(Env.Flow("welcome", 1, "hello", Env.Act("hello", "pause"), Wait("pause", "followup", TimeSpan.FromDays(2)), Env.Act("followup")));
+        }, ef);
+        using var _ = env.Tenants.Use("t1");
+
+        var run = await env.Engine.StartAsync("welcome");
+        Assert.Equal(WorkflowStatus.Waiting, run.Status);
+        Assert.Equal(Env.T0.AddDays(2), run.WakeAt);
+        Assert.Equal((run.Id, "t1", Env.T0.AddDays(2)), Assert.Single(scheduler.Scheduled));
+        Assert.Equal(["hello:{}"], env.Log);
+
+        env.Time.Advance(TimeSpan.FromDays(1));
+        Assert.Equal(WorkflowStatus.Waiting, (await env.Engine.WakeAsync(run.Id)).Status);   // early
+        using (env.Tenants.UseSystem()) Assert.Equal(0, await env.Engine.WakeDueAsync());
+
+        env.Time.Advance(TimeSpan.FromDays(1));
+        var done = await env.Engine.WakeAsync(run.Id);
+        Assert.Equal(WorkflowStatus.Succeeded, done.Status);
+        Assert.Null(done.WakeAt);
+        Assert.Equal(["hello", "pause", "pause", "followup"], done.History.Select(h => h.StepId));
+        Assert.Equal(StepOutcome.Woke, done.History[2].Outcome);
+        Assert.Equal(WorkflowStatus.Succeeded, (await env.Engine.WakeAsync(run.Id)).Status);  // a repeated wake-up is harmless
+        Assert.Equal(2, env.Log.Count);
+    }
+
+    [Fact]
+    public async Task The_sweep_wakes_due_runs_in_their_own_tenant_and_waits_until_a_date_in_the_data()
+    {
+        await using var env = new Env(s => s.AddWorkflow(Env.Flow("renewal", 1, "w", Wait("w", "remind", until: "input.renewsOn"), Env.Act("remind"))), ef: true);
+        WorkflowRun a, b, past;
+        using (env.Tenants.Use("t1")) a = await env.Engine.StartAsync("renewal", JsonNode.Parse("""{"renewsOn":"2026-03-20"}"""));
+        using (env.Tenants.Use("t2")) b = await env.Engine.StartAsync("renewal", JsonNode.Parse("""{"renewsOn":"2026-04-01T09:00:00Z"}"""));
+        using (env.Tenants.Use("t2")) past = await env.Engine.StartAsync("renewal", JsonNode.Parse("""{"renewsOn":"2020-01-01"}"""));
+        Assert.Equal(WorkflowStatus.Succeeded, past.Status);                     // already due: no pause
+        Assert.Equal(new DateTimeOffset(2026, 3, 20, 0, 0, 0, TimeSpan.Zero), a.WakeAt);
+
+        env.Time.Now = new DateTimeOffset(2026, 3, 21, 0, 0, 0, TimeSpan.Zero);
+        using (env.Tenants.UseSystem()) Assert.Equal(1, await env.Engine.WakeDueAsync());
+        using (env.Tenants.Use("t1")) Assert.Equal(WorkflowStatus.Succeeded, (await env.Engine.GetAsync(a.Id)).Status);
+        using (env.Tenants.Use("t2")) Assert.Equal(WorkflowStatus.Waiting, (await env.Engine.GetAsync(b.Id)).Status);
+    }
+
+    [Fact]
+    public async Task A_split_divides_runs_by_weight_and_keeps_each_runs_branch()
+    {
+        await using var env = new Env(s => s.AddWorkflow(Env.Flow("split", 1, "s",
+            new StepDefinition("s", StepKind.Split) { Branches = [new() { Weight = 3, Next = "a", Label = "A" }, new() { Weight = 1, Next = "b", Label = "B" }] },
+            Env.Act("a"), Env.Act("b"))));
+        using var _ = env.Tenants.Use("t1");
+        var runs = new List<WorkflowRun>();
+        for (var i = 0; i < 400; i++) runs.Add(await env.Engine.StartAsync("split"));
+        var toA = runs.Count(r => r.History.Last().StepId == "a");
+        Assert.InRange(toA, 260, 340);                                           // about three quarters
+        Assert.All(runs, r => Assert.Equal(r.History.Last().StepId == "a" ? "A" : "B", (string)r.Data["splits"]!["s"]!));
+        Assert.Equal(WorkflowEngine.Branch([new() { Weight = 1, Next = "x" }, new() { Weight = 1, Next = "y" }], runs[0].Id, "s").Next,
+            WorkflowEngine.Branch([new() { Weight = 1, Next = "x" }, new() { Weight = 1, Next = "y" }], runs[0].Id, "s").Next);
+    }
+
+    [Fact]
+    public async Task Definitions_can_come_from_a_tenant_source_and_runs_can_move_to_a_new_version()
+    {
+        var defs = new Dictionary<(string, string, int), WorkflowDefinition>
+        {
+            [("t1", "journey-1", 1)] = Env.Flow("journey-1", 1, "w", Wait("w", "old", TimeSpan.FromHours(1)), Env.Act("old")),
+            [("t1", "journey-1", 2)] = Env.Flow("journey-1", 2, "w", Wait("w", "new", TimeSpan.FromHours(1)), Env.Act("new")),
+        };
+        await using var env = new Env(s => s.AddSingleton<IWorkflowDefinitionSource>(sp => new Source(defs, sp.GetRequiredService<ITenantContext>())));
+        WorkflowRun run;
+        using (env.Tenants.Use("t1"))
+        {
+            run = await env.Engine.StartAsync("journey-1", options: new StartOptions { Version = 1 });
+            Assert.Equal(1, run.WorkflowVersion);
+            Assert.Equal(2, (await env.Engine.StartAsync("journey-1")).WorkflowVersion);   // latest by default
+            await Assert.ThrowsAsync<InvalidRunStateException>(() => env.Engine.MigrateAsync(run.Id, 2, atStep: "missing"));
+            var moved = await env.Engine.MigrateAsync(run.Id, 2);
+            Assert.Equal((2, "w", WorkflowStatus.Waiting), (moved.WorkflowVersion, moved.CurrentStep, moved.Status));
+            env.Time.Advance(TimeSpan.FromHours(2));
+            await env.Engine.WakeAsync(run.Id);
+        }
+        Assert.Contains("new:{}", env.Log);
+        Assert.DoesNotContain("old:{}", env.Log);
+        using (env.Tenants.Use("t2")) await Assert.ThrowsAsync<UnknownWorkflowException>(() => env.Engine.StartAsync("journey-1")); // another tenant's
+    }
+
+    [Fact]
+    public void Wait_and_split_steps_are_validated()
+    {
+        var errors = Assert.Throws<WorkflowValidationException>(() => new ServiceCollection().AddWorkflow(Env.Flow("bad", 1, "w",
+            new StepDefinition("w", StepKind.Wait) { Wait = new WaitDefinition() },
+            new StepDefinition("s", StepKind.Split) { Branches = [new() { Weight = 0, Next = "nowhere" }] }))).Errors;
+        Assert.Contains(errors, e => e.Contains("Duration or an UntilPath", StringComparison.Ordinal));
+        Assert.Contains(errors, e => e.Contains("not all zero", StringComparison.Ordinal));
+        Assert.Contains(errors, e => e.Contains("'nowhere' does not exist", StringComparison.Ordinal));
+    }
+}

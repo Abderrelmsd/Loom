@@ -139,6 +139,15 @@ internal static partial class WorkflowValidator
                 case StepKind.Action when string.IsNullOrWhiteSpace(s.Action): errors.Add($"Step '{s.Id}': action steps need an Action name."); break;
                 case StepKind.Condition when s.Condition is null: errors.Add($"Step '{s.Id}': condition steps need a Condition."); break;
                 case StepKind.Approval when s.Approval is null: errors.Add($"Step '{s.Id}': approval steps need an Approval definition."); break;
+                case StepKind.Wait when s.Wait is null || (s.Wait.Duration is null && string.IsNullOrWhiteSpace(s.Wait.UntilPath)):
+                    errors.Add($"Step '{s.Id}': wait steps need a Duration or an UntilPath."); break;
+                case StepKind.Wait when s.Wait.Duration is { } duration && duration < TimeSpan.Zero:
+                    errors.Add($"Step '{s.Id}': a wait cannot be negative."); break;
+                case StepKind.Split when s.Branches is not { Count: > 0 }: errors.Add($"Step '{s.Id}': split steps need at least one branch."); break;
+                case StepKind.Split:
+                    if (s.Branches.Any(b => b.Weight < 0) || s.Branches.Sum(b => b.Weight) <= 0) errors.Add($"Step '{s.Id}': branch weights must be non-negative and not all zero.");
+                    foreach (var b in s.Branches) Target(s, "branch", b.Next);
+                    break;
             }
             if (s.Retry is { } r && (r.MaxAttempts < 1 || r.MaxAttempts > 20)) errors.Add($"Step '{s.Id}': Retry.MaxAttempts must be 1-20.");
         }

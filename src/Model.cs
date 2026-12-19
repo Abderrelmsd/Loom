@@ -4,15 +4,15 @@ using System.Text.Json.Serialization;
 
 namespace Loom;
 
-public enum StepKind { Action, Condition, Approval }
+public enum StepKind { Action, Condition, Approval, Wait, Split }
 
 public enum ConditionOp { Eq, Ne, Gt, Gte, Lt, Lte, Contains, In, Exists }
 
 public enum TriggerKind { Event, Schedule }
 
-public enum WorkflowStatus { Running = 0, WaitingApproval = 1, Succeeded = 2, Failed = 3, Rejected = 4, Cancelled = 5 }
+public enum WorkflowStatus { Running = 0, WaitingApproval = 1, Succeeded = 2, Failed = 3, Rejected = 4, Cancelled = 5, Waiting = 6 }
 
-public enum StepOutcome { Succeeded, Failed, BranchedTrue, BranchedFalse, Waiting, Approved, Rejected }
+public enum StepOutcome { Succeeded, Failed, BranchedTrue, BranchedFalse, Waiting, Approved, Rejected, Woke, Branched }
 
 /// <summary>Retry with exponential backoff for an action step. <c>MaxAttempts</c> counts the first try.</summary>
 public sealed class RetryPolicy
@@ -46,6 +46,24 @@ public sealed class ApprovalDefinition
     public string? Description { get; init; }
 }
 
+/// <summary>
+/// A durable pause: for <see cref="Duration"/>, or until the time at <see cref="UntilPath"/> in the run data (an ISO 8601 timestamp or date).
+/// With both, the later of the two. A time already past continues at once.
+/// </summary>
+public sealed class WaitDefinition
+{
+    public TimeSpan? Duration { get; init; }
+    public string? UntilPath { get; init; }
+}
+
+/// <summary>One branch of a random split: the share of runs (by <see cref="Weight"/> among the branches) that go to <see cref="Next"/>.</summary>
+public sealed class SplitBranch
+{
+    public int Weight { get; init; } = 1;
+    public string? Next { get; init; }
+    public string? Label { get; init; }
+}
+
 public sealed record StepDefinition(string Id, StepKind Kind)
 {
     /// <summary>Action steps: the registered action name.</summary>
@@ -63,6 +81,10 @@ public sealed record StepDefinition(string Id, StepKind Kind)
     public ApprovalDefinition? Approval { get; init; }
     /// <summary>Approval steps: where to go when rejected; without it the run ends as <see cref="WorkflowStatus.Rejected"/>.</summary>
     public string? OnReject { get; init; }
+    /// <summary>Wait steps: how long, or until when (then <see cref="Next"/>).</summary>
+    public WaitDefinition? Wait { get; init; }
+    /// <summary>Split steps: the weighted branches. A run's branch is fixed by its id, so recovery never re-rolls it.</summary>
+    public List<SplitBranch>? Branches { get; init; }
 }
 
 /// <summary>Starts runs automatically. Event: a Mesh event by name (its payload becomes the run input; the event must carry a tenant). Schedule: a Metronome cron in <see cref="TenantId"/>'s context.</summary>
@@ -119,6 +141,8 @@ public sealed class WorkflowRun
     public DateTimeOffset? FinishedAt { get; set; }
     /// <summary>Optimistic-concurrency revision, incremented by every save.</summary>
     public long Rev { get; set; }
+    /// <summary>While <see cref="WorkflowStatus.Waiting"/>: when the wait ends.</summary>
+    public DateTimeOffset? WakeAt { get; set; }
 
     public bool IsFinished => Status is WorkflowStatus.Succeeded or WorkflowStatus.Failed or WorkflowStatus.Rejected or WorkflowStatus.Cancelled;
 
