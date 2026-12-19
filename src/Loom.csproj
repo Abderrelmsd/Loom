@@ -4,6 +4,7 @@
     <PackageProjectUrl>https://github.com/Abderrelmsd/Loom</PackageProjectUrl>
     <PackageId>Loom</PackageId>
     <Description>Workflow/rule engine: versioned step graphs, triggers (Mesh events, Metronome schedules), conditionals, retries and human approvals with persisted state on Bedrock.</Description>
+    <PackageTags>dotnet;csharp;workflow;workflow-engine;automation;approvals</PackageTags>
     <RootNamespace>Loom</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
