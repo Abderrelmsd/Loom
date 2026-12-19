@@ -2,7 +2,7 @@
   <PropertyGroup>
     <RepositoryUrl>https://github.com/Abderrelmsd/Loom</RepositoryUrl>
     <PackageProjectUrl>https://github.com/Abderrelmsd/Loom</PackageProjectUrl>
-    <PackageId>abderrelmsd.Loom</PackageId>
+    <PackageId>Abderrelmsd.Loom</PackageId>
     <Description>Workflow/rule engine: versioned step graphs, triggers (Mesh events, Metronome schedules), conditionals, retries and human approvals with persisted state on Bedrock.</Description>
     <PackageTags>dotnet;csharp;workflow;workflow-engine;automation;approvals</PackageTags>
     <RootNamespace>Loom</RootNamespace>
@@ -13,9 +13,9 @@
     <PackageReference Include="Microsoft.Extensions.Options" Version="10.0.12" />
     <PackageReference Include="Microsoft.Extensions.Options.DataAnnotations" Version="10.0.12" />
     <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" Version="10.0.12" />
-    <PackageReference Include="abderrelmsd.Bedrock" Version="0.4.1" />
-    <PackageReference Include="abderrelmsd.Mesh" Version="0.1.0" />
-    <PackageReference Include="abderrelmsd.Metronome" Version="0.1.0" />
+    <PackageReference Include="Abderrelmsd.Bedrock" Version="0.4.1" />
+    <PackageReference Include="Abderrelmsd.Mesh" Version="0.1.0" />
+    <PackageReference Include="Abderrelmsd.Metronome" Version="0.1.0" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Loom.Tests" />
