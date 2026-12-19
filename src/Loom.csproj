@@ -12,7 +12,7 @@
     <PackageReference Include="Microsoft.Extensions.Options" Version="10.0.12" />
     <PackageReference Include="Microsoft.Extensions.Options.DataAnnotations" Version="10.0.12" />
     <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" Version="10.0.12" />
-    <PackageReference Include="Bedrock" Version="0.1.0" />
+    <PackageReference Include="Bedrock" Version="0.4.1" />
     <PackageReference Include="Mesh" Version="0.1.0" />
     <PackageReference Include="Metronome" Version="0.1.0" />
   </ItemGroup>
