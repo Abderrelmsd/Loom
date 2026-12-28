@@ -10,7 +10,7 @@ namespace Loom;
 /// <summary>Subscribes the latest version of each workflow to its Mesh event triggers, and validates the registry at startup.</summary>
 internal sealed class TriggerHost(IWorkflowRegistry registry, IServiceProvider sp, ITenantContextAccessor tenants, ILogger<TriggerHost> logger) : IHostedService
 {
-    private readonly List<IDisposable> _subs = [];
+    private List<IDisposable> _subs = [];
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
@@ -44,8 +44,8 @@ internal sealed class TriggerHost(IWorkflowRegistry registry, IServiceProvider s
 
     public Task StopAsync(CancellationToken cancellationToken)
     {
-        foreach (var s in _subs) s.Dispose();
-        _subs.Clear();
+        // A host can be stopped twice at once (its own stop and its disposal): whoever takes the list releases it.
+        foreach (var s in Interlocked.Exchange(ref _subs, [])) s.Dispose();
         return Task.CompletedTask;
     }
 }
