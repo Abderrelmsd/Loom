@@ -605,3 +605,46 @@ public class WaitSplitAndSourceTests
         Assert.Contains(errors, e => e.Contains("'nowhere' does not exist", StringComparison.Ordinal));
     }
 }
+
+public class TriggerHostTests
+{
+    /// <summary>A bus that reports each released subscription, so that a test can stop the host again at that moment.</summary>
+    private sealed class StoppingBus : IEventBus, IServiceProvider
+    {
+        public Action OnRelease { get; set; } = () => { };
+        public List<string?> Released { get; } = [];
+
+        public object? GetService(Type serviceType) => serviceType == typeof(IEventBus) ? this : null;
+        public Task PublishAsync<TEvent>(TEvent @event, PublishOptions? options = null, CancellationToken cancellationToken = default) where TEvent : notnull => Task.CompletedTask;
+        public IDisposable Subscribe<TEvent>(Func<TEvent, EventContext, CancellationToken, Task> handler) where TEvent : notnull => throw new NotSupportedException();
+        public IDisposable SubscribeRaw(string? eventName, Func<EventEnvelope, CancellationToken, Task> handler) => new Subscription(this, eventName);
+
+        private sealed class Subscription(StoppingBus bus, string? name) : IDisposable
+        {
+            public void Dispose()
+            {
+                if (bus.Released.Count > 10) throw new InvalidOperationException("Released again and again.");
+                bus.Released.Add(name);
+                bus.OnRelease();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task A_second_stop_during_the_first_does_not_fail_and_every_subscription_is_released_once()
+    {
+        await using var env = new Env(s => s
+            .AddWorkflow(Env.Flow("one", 1, "a", Env.Act("a")) with { Triggers = [new TriggerDefinition { Kind = TriggerKind.Event, EventName = "first.happened" }] })
+            .AddWorkflow(Env.Flow("two", 1, "a", Env.Act("a")) with { Triggers = [new TriggerDefinition { Kind = TriggerKind.Event, EventName = "second.happened" }] }));
+        var bus = new StoppingBus();
+        var host = new TriggerHost(env.Sp.GetRequiredService<IWorkflowRegistry>(), bus, env.Tenants,
+            env.Sp.GetRequiredService<ILogger<TriggerHost>>());
+        bus.OnRelease = () => host.StopAsync(CancellationToken.None).GetAwaiter().GetResult(); // the second stop arrives in the middle of the first
+
+        await host.StartAsync(CancellationToken.None);
+        await host.StopAsync(CancellationToken.None);
+        await host.StopAsync(CancellationToken.None);
+
+        Assert.Equal(["first.happened", "second.happened"], bus.Released.Order());
+    }
+}

@@ -4,6 +4,14 @@ All notable changes to Loom are recorded here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.2.1]
+
+### Fixed
+
+- Stopping the host twice at the same time no longer fails with "Collection was modified": event trigger subscriptions are released once, by whichever stop comes first.
+
+## [0.2.0]
+
 ### Changed
 
 - Now includes the work from the feature branches (`feature/journeys`); the package version is 0.2.0. Earlier history lives on those branches.
