@@ -4,6 +4,10 @@ All notable changes to Loom are recorded here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+### Changed
+
+- Requires .NET 11 (was .NET 10), with the newest stable libraries; the package version is 0.3.0.
+
 ## [0.2.1]
 
 ### Fixed
